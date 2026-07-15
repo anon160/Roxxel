@@ -1,5 +1,8 @@
 import os
 import math
+import operator
+from contextlib import suppress
+from itertools import accumulate
 import jax
 import jax.numpy as jnp
 import optax
@@ -27,9 +30,9 @@ class Curriculum:
         self.phases = []
         for p in phases:
             p_obj = dict(p)
-            if "batch_size" not in p_obj or "seq_len" not in p_obj:
+            if not {"batch_size", "seq_len"}.issubset(p_obj):
                 raise ValueError("Phase dict must specify both 'batch_size' and 'seq_len'.")
-            if "steps" not in p_obj and "epochs" not in p_obj:
+            if not {"steps", "epochs"} & set(p_obj):
                 raise ValueError("Phase dict must specify either 'steps' or 'epochs'.")
                 
             if p_obj.get("steps") is None:
@@ -163,6 +166,16 @@ class Trainer:
         # Build and JIT compile the training step internally
         @nnx.jit(static_argnums=(2,))
         def train_step(state, batch, grad_accum_steps):
+            def _apply_update(state, grads):
+                try:
+                    state.optimizer.update(state.model, grads)
+                except TypeError:
+                    state.optimizer.update(grads)
+                try:
+                    state.step[...] += 1
+                except (TypeError, ValueError, AttributeError, KeyError):
+                    state.step.value += 1
+
             if grad_accum_steps > 1:
                 graphdef, model_state = nnx.split(state.model)
                 
@@ -190,36 +203,31 @@ class Trainer:
                 
                 # Register JAX-native NaN check callback
                 jax.debug.callback(_host_check_nan, loss, state.step[...])
-                
-                try:
-                    state.optimizer.update(state.model, grads)
-                except TypeError:
-                    state.optimizer.update(grads)
-                try:
-                    state.step[...] += 1
-                except (TypeError, ValueError, AttributeError, KeyError):
-                    state.step.value += 1
+
+                _apply_update(state, grads)
                 return {"loss": loss, "ppl": jnp.exp(loss)}
             else:
                 def loss_fn_wrap(model):
                     return self.loss_fn(model, batch)
-                    
+
                 loss, grads = nnx.value_and_grad(loss_fn_wrap)(state.model)
-                
+
                 # Register JAX-native NaN check callback
                 jax.debug.callback(_host_check_nan, loss, state.step[...])
-                
-                try:
-                    state.optimizer.update(state.model, grads)
-                except TypeError:
-                    state.optimizer.update(grads)
-                try:
-                    state.step[...] += 1
-                except (TypeError, ValueError, AttributeError, KeyError):
-                    state.step.value += 1
+
+                _apply_update(state, grads)
                 return {"loss": loss, "ppl": jnp.exp(loss)}
             
         self.train_step_fn = train_step
+
+    @staticmethod
+    def _resolve_grad_accum(batch_size, phase_idx, grad_accum_steps=1):
+        if grad_accum_steps > 1:
+            ga = min(grad_accum_steps, batch_size)
+            if batch_size % ga != 0:
+                raise ValueError(f"Batch size {batch_size} of Phase {phase_idx} must be divisible by grad_accum_steps {ga}.")
+            return ga
+        return 1
 
     def run(self):
         """
@@ -274,11 +282,7 @@ class Trainer:
                 current_weights = p_weights
                 
                 # Check for divisible batch size and gradient accumulation
-                current_grad_accum_steps = self.grad_accum_steps
-                if current_grad_accum_steps > 1:
-                    current_grad_accum_steps = min(current_grad_accum_steps, current_batch_size)
-                    if current_batch_size % current_grad_accum_steps != 0:
-                        raise ValueError(f"Batch size {current_batch_size} of Phase {idx + 1} must be divisible by grad_accum_steps {current_grad_accum_steps}.")
+                current_grad_accum_steps = self._resolve_grad_accum(current_batch_size, idx + 1, self.grad_accum_steps)
                 break
                 
         # Calculate remaining target steps for the active streaming window session
@@ -333,11 +337,8 @@ class Trainer:
                     jax.block_until_ready(old_metrics)
 
             # Precompute phase boundary steps for O(1) lookup
-            phase_boundaries = {}
-            boundary_acc = 0
-            for pidx, phase in enumerate(self.curriculum.phases[:-1]):
-                boundary_acc += phase["steps"]
-                phase_boundaries[boundary_acc] = pidx
+            phase_steps = [p["steps"] for p in self.curriculum.phases[:-1]]
+            phase_boundaries = dict(zip(accumulate(phase_steps), range(len(phase_steps))))
 
             curr_step = start_step
             while curr_step < total_train_steps:
@@ -398,21 +399,16 @@ class Trainer:
                         next_seq = next_phase["seq_len"]
                         next_weights = next_phase.get("weights")
                         
-                        # Check for divisible batch size and gradient accumulation
-                        current_grad_accum_steps = self.grad_accum_steps
-                        if current_grad_accum_steps > 1:
-                            current_grad_accum_steps = min(current_grad_accum_steps, next_batch)
-                            if next_batch % current_grad_accum_steps != 0:
-                                raise ValueError(f"Batch size {next_batch} of Phase {phase_idx + 2} must be divisible by grad_accum_steps {current_grad_accum_steps}.")
+                        current_grad_accum_steps = self._resolve_grad_accum(next_batch, phase_idx + 2, self.grad_accum_steps)
                         
                         if self.logger:
                             self.logger.log_message(f"🎯 Step {curr_step} hit! Swapping dynamically to Phase {phase_idx + 2} [SEQ: {next_seq} | BATCH: {next_batch}]...")
                             
                         # Expand historical ledger
-                        completed_phases_ledger = [
-                            (p["steps"], p["batch_size"], p["seq_len"])
-                            for p in self.curriculum.phases[:phase_idx + 1]
-                        ]
+                        getter = operator.itemgetter("steps", "batch_size", "seq_len")
+                        completed_phases_ledger = list(
+                            map(getter, self.curriculum.phases[:phase_idx + 1])
+                        )
                         
                         # Re-instantiate JAX stream with updated shape configurations
                         loader_stream = make_stream(
@@ -439,21 +435,14 @@ class Trainer:
             if self.curriculum.mix_streamers:
                 for ds in self.curriculum.mix_streamers.values():
                     if hasattr(ds, "close"):
-                        try:
+                        with suppress(Exception):
                             ds.close()
-                        except Exception:
-                            pass
             if self._own_checkpointer and self.checkpointer:
-                # Wait for any pending async checkpoint saves to finish
-                if hasattr(self.checkpointer, "mngr") and hasattr(self.checkpointer.mngr, "wait_until_finished"):
-                    try:
-                        self.checkpointer.mngr.wait_until_finished()
-                    except Exception:
-                        pass
-                if hasattr(self.checkpointer, "mngr") and hasattr(self.checkpointer.mngr, "close"):
-                    try:
-                        self.checkpointer.mngr.close()
-                    except Exception:
-                        pass
+                mngr = getattr(self.checkpointer, "mngr", None)
+                if mngr:
+                    with suppress(Exception):
+                        mngr.wait_until_finished()
+                    with suppress(Exception):
+                        mngr.close()
             if self.logger:
                 self.logger.log_message("✅ Global Multi-Phase Execution Complete. Roxxel Instance Closed Safely.")

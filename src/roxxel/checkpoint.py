@@ -67,12 +67,8 @@ class Checkpointer:
         if latest_step is None:
             return 0
 
-        def get_abstract_state_template():
-            abstract_model = nnx.eval_shape(lambda: nnx.merge(self.graphdef, nnx.state((self.model, self.optimizer))))
-            _, abstract_state = nnx.split(abstract_model)
-            return abstract_state
-
-        abstract_template = get_abstract_state_template()
+        abstract_model = nnx.eval_shape(lambda: nnx.merge(self.graphdef, nnx.state((self.model, self.optimizer))))
+        _, abstract_template = nnx.split(abstract_model)
 
         restored_state = self.mngr.restore(
             latest_step,

@@ -1,3 +1,4 @@
+import functools
 import os
 import glob
 import struct
@@ -7,22 +8,53 @@ import threading
 import numpy as np
 import jax
 
-_DEFAULT_MESH = None
-_DEFAULT_SHARDING = None
+
+def _weighted_choice(names, weights, rem_bytes, bytes_per_step, rng):
+    active = [n for n in names if rem_bytes[n] >= bytes_per_step[n]]
+    if not active:
+        return None
+    if len(active) == 1:
+        return active[0]
+    active_w = np.array([weights[n] for n in active], dtype=np.float64)
+    s = active_w.sum()
+    return None if s <= 0 else rng.choice(active, p=active_w / s)
 
 
+def _dataset_bytes_per_step(names, all_datasets, batch_size, seq_len):
+    return {
+        name: batch_size * seq_len * np.dtype(getattr(all_datasets[name], "dtype", "uint8")).itemsize
+        for name in names
+    }
+
+
+def _uniform_block_generator(data_generator, block_size, encode_item, sep_bytes=None, pad_func=None):
+    buffer = bytearray()
+    for item in data_generator:
+        item_bytes = encode_item(item)
+        buffer.extend(item_bytes)
+        if sep_bytes is not None:
+            buffer.extend(sep_bytes)
+        while len(buffer) >= block_size:
+            yield bytes(buffer[:block_size])
+            del buffer[:block_size]
+    if len(buffer) > 0:
+        pad_len = block_size - len(buffer)
+        pad = pad_func(pad_len) if pad_func else b"\x00" * pad_len
+        buffer.extend(pad)
+        yield bytes(buffer)
+
+
+@functools.cache
 def _get_default_sharding():
-    global _DEFAULT_MESH, _DEFAULT_SHARDING
-    if _DEFAULT_SHARDING is None:
-        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-        from jax.experimental import mesh_utils
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from jax.experimental import mesh_utils
 
-        devices = jax.devices()
-        _DEFAULT_MESH = Mesh(
-            mesh_utils.create_device_mesh((len(devices),)), axis_names=("data",)
-        )
-        _DEFAULT_SHARDING = NamedSharding(_DEFAULT_MESH, P("data", None))
-    return _DEFAULT_MESH, _DEFAULT_SHARDING
+    devices = jax.devices()
+    mesh = Mesh(
+        mesh_utils.create_device_mesh((len(devices),)), axis_names=("data",)
+    )
+    sharding = NamedSharding(mesh, P("data", None))
+    return mesh, sharding
 
 
 class RoxxelStream:
@@ -50,37 +82,29 @@ class RoxxelStream:
         self._stop_event = threading.Event()
 
     @staticmethod
+    def _put_with_retry(q_inst, item, stop_event):
+        while not stop_event.is_set():
+            try:
+                q_inst.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+    @staticmethod
     def _prefetch_worker(stop_event, q_inst, generator, exception_ref):
         try:
             for item in generator:
                 if stop_event.is_set():
                     break
-
-                # Block until we can put the item, checking for cancellation
-                while not stop_event.is_set():
-                    try:
-                        q_inst.put(item, timeout=0.1)
-                        break
-                    except queue.Full:
-                        continue
+                RoxxelStream._put_with_retry(q_inst, item, stop_event)
 
             if not stop_event.is_set():
-                while not stop_event.is_set():
-                    try:
-                        q_inst.put(None, timeout=0.1)  # Sentinel
-                        break
-                    except queue.Full:
-                        continue
+                RoxxelStream._put_with_retry(q_inst, None, stop_event)
         except Exception as e:
             ref = exception_ref()
             if ref is not None:
                 ref._exception = e
-            while not stop_event.is_set():
-                try:
-                    q_inst.put(None, timeout=0.1)
-                    break
-                except queue.Full:
-                    continue
+            RoxxelStream._put_with_retry(q_inst, None, stop_event)
 
     def __iter__(self):
         if not self._started and self.prefetch_size > 0:
@@ -162,9 +186,28 @@ class Roxxel:
     # =====================================================================
     # API 1: FUSED FIXED-BLOCK WRITE STREAM (WITH SHARDING)
     # =====================================================================
-    # =====================================================================
-    # API 1: FUSED FIXED-BLOCK WRITE STREAM (WITH SHARDING)
-    # =====================================================================
+
+    @staticmethod
+    def _strip_existing_footer(path):
+        if not os.path.exists(path):
+            return [], 0
+        total_file_bytes = os.path.getsize(path)
+        if total_file_bytes < 32:
+            return [], 0
+        with open(path, "rb") as f:
+            f.seek(total_file_bytes - 32)
+            footer_block = f.read(32)
+            total_records, raw_data_size, dtype_bytes, file_signature = (
+                struct.unpack("<qq8s8s", footer_block)
+            )
+        if file_signature != b"ROXXEL02":
+            return [], 0
+        with open(path, "rb") as f:
+            f.seek(raw_data_size)
+            end_offsets = np.fromfile(f, dtype="<i8", count=total_records).tolist()
+        with open(path, "r+b") as f:
+            f.truncate(raw_data_size)
+        return end_offsets, raw_data_size
 
     @staticmethod
     def _load_tokenizer(tokenizer):
@@ -199,6 +242,14 @@ class Roxxel:
                 "tokenizer must be a tokenizer instance (with an encode method) or a "
                 "HuggingFace model ID/local path string."
             )
+
+    @property
+    def _base_path(self):
+        if len(self.filepaths) == 0:
+            if self.raw_filepath:
+                return self.raw_filepath
+            raise ValueError("No filepath specified to write to.")
+        return self.filepaths[0]
 
     def write(
         self,
@@ -260,15 +311,7 @@ class Roxxel:
         """
         tok = self._load_tokenizer(tokenizer)
         self.close()
-
-        # Deduce a write path even if self.filepaths is empty due to a new glob pattern
-        if len(self.filepaths) == 0:
-            if self.raw_filepath:
-                base_path = self.raw_filepath
-            else:
-                raise ValueError("No filepath specified to write to.")
-        else:
-            base_path = self.filepaths[0]
+        base_path = self._base_path
 
         # Extract separator and padding token IDs
         eos_id = None
@@ -276,20 +319,18 @@ class Roxxel:
             eos_id = tok.eos_token_id
 
         if eos_id is None and hasattr(tok, 'token_to_id'):
-            # Check common EOS token names
-            for eos_candidate in ['</s>', '<|endoftext|>', '<eos>', '<|end|>', '[EOS]']:
-                candidate_id = tok.token_to_id(eos_candidate)
-                if candidate_id is not None:
-                    eos_id = candidate_id
-                    break
+            eos_id = next(
+                (tok.token_to_id(c) for c in ['</s>', '<|endoftext|>', '<eos>', '<|end|>', '[EOS]']
+                 if tok.token_to_id(c) is not None),
+                None
+            )
 
         if eos_id is None:
-            if hasattr(tok, 'get_vocab_size'):
-                eos_id = tok.get_vocab_size() - 1
-            elif hasattr(tok, 'vocab_size'):
-                eos_id = tok.vocab_size - 1
-            else:
-                eos_id = 0
+            eos_id = (
+                tok.get_vocab_size() - 1 if hasattr(tok, 'get_vocab_size')
+                else tok.vocab_size - 1 if hasattr(tok, 'vocab_size')
+                else 0
+            )
 
         # Determine pad token ID (fall back to EOS)
         pad_id = None
@@ -297,22 +338,20 @@ class Roxxel:
             pad_id = tok.pad_token_id
 
         if pad_id is None and hasattr(tok, 'token_to_id'):
-            for pad_candidate in ['<pad>', '[PAD]', '<|pad|>']:
-                candidate_id = tok.token_to_id(pad_candidate)
-                if candidate_id is not None:
-                    pad_id = candidate_id
-                    break
+            pad_id = next(
+                (tok.token_to_id(c) for c in ['<pad>', '[PAD]', '<|pad|>']
+                 if tok.token_to_id(c) is not None),
+                None
+            )
         if pad_id is None:
             pad_id = eos_id
 
         # Determine vocab size
-        vocab_size = None
-        if hasattr(tok, 'get_vocab_size'):
-            vocab_size = tok.get_vocab_size()
-        elif hasattr(tok, 'vocab_size'):
-            vocab_size = tok.vocab_size
-        else:
-            vocab_size = 65536
+        vocab_size = (
+            tok.get_vocab_size() if hasattr(tok, 'get_vocab_size')
+            else tok.vocab_size if hasattr(tok, 'vocab_size')
+            else 65536
+        )
 
         # Determine token dtype — use int32 for vocab sizes > 65535, else int16
         if dtype is not None:
@@ -329,48 +368,37 @@ class Roxxel:
         sep_bytes = np.array([eos_id], dtype=token_dtype).tobytes()
         pad_bytes_single = np.array([pad_id], dtype=token_dtype).tobytes()
 
-        def uniform_block_generator():
-            buffer = bytearray()
-
-            for item in data_generator:
-                if isinstance(item, str):
+        def encode_item(item):
+            match item:
+                case str():
                     encoding = tok.encode(item)
-                    if hasattr(encoding, 'ids'):
-                        token_ids = encoding.ids
-                    elif isinstance(encoding, dict) and 'input_ids' in encoding:
-                        token_ids = encoding['input_ids']
-                    else:
-                        token_ids = encoding
-                    item_bytes = np.array(token_ids, dtype=token_dtype).tobytes()
-                elif isinstance(item, np.ndarray):
-                    item_bytes = item.astype(token_dtype).tobytes()
-                elif isinstance(item, (list, tuple)):
-                    item_bytes = np.array(item, dtype=token_dtype).tobytes()
-                elif isinstance(item, (bytes, bytearray)):
-                    item_bytes = bytes(item)
-                else:
+                    token_ids = (
+                        encoding.ids if hasattr(encoding, 'ids')
+                        else encoding['input_ids'] if isinstance(encoding, dict) and 'input_ids' in encoding
+                        else encoding
+                    )
+                    return np.array(token_ids, dtype=token_dtype).tobytes()
+                case np.ndarray():
+                    return item.astype(token_dtype).tobytes()
+                case list() | tuple():
+                    return np.array(item, dtype=token_dtype).tobytes()
+                case bytes() | bytearray():
+                    return bytes(item)
+                case _:
                     raise TypeError(
                         "Data generator items must be strings, numpy arrays, "
                         "lists/tuples of token IDs, or raw bytes."
                     )
 
-                buffer.extend(item_bytes)
-                buffer.extend(sep_bytes)
-
-                while len(buffer) >= block_size:
-                    yield bytes(buffer[:block_size])
-                    del buffer[:block_size]
-
-            # Flush trailing residual blocks with padding
-            if len(buffer) > 0:
-                pad_len = block_size - len(buffer)
-                pad_bytes = (pad_bytes_single * (pad_len // element_size + 1))[:pad_len]
-                buffer.extend(pad_bytes)
-                yield bytes(buffer)
+        block_stream = _uniform_block_generator(
+            data_generator, block_size, encode_item,
+            sep_bytes=sep_bytes,
+            pad_func=lambda pad_len: (pad_bytes_single * (pad_len // element_size + 1))[:pad_len],
+        )
 
         # Call underlying write orchestrator
         self._write_orchestrator(
-            uniform_block_generator(),
+            block_stream,
             max_shard_bytes,
             lambda: detected_dtype,
         )
@@ -388,62 +416,35 @@ class Roxxel:
         binary separator.
         """
         self.close()
-
-        # Deduce a write path even if self.filepaths is empty due to a new glob pattern
-        if len(self.filepaths) == 0:
-            if self.raw_filepath:
-                base_path = self.raw_filepath
-            else:
-                raise ValueError("No filepath specified to write to.")
-        else:
-            base_path = self.filepaths[0]
-
+        base_path = self._base_path
         detected_dtype = dtype
 
-        # Uniform Block generator packing logic
-        def uniform_block_generator():
+        def encode_item(item):
             nonlocal detected_dtype
-            buffer = bytearray()
-            for item in data_generator:
-                if isinstance(item, str):
-                    item_bytes = item.encode("utf-8")
-                    if detected_dtype is None:
-                        detected_dtype = "uint8"
-                elif isinstance(item, bytes) or isinstance(item, bytearray):
-                    item_bytes = bytes(item)
-                    if detected_dtype is None:
-                        detected_dtype = "uint8"
-                elif isinstance(item, np.ndarray):
-                    item_bytes = item.tobytes()
-                    if detected_dtype is None:
-                        detected_dtype = str(item.dtype)
-                else:
+            match item:
+                case str():
+                    detected_dtype = detected_dtype or "uint8"
+                    return item.encode("utf-8")
+                case bytes() | bytearray():
+                    detected_dtype = detected_dtype or "uint8"
+                    return bytes(item)
+                case np.ndarray():
+                    detected_dtype = detected_dtype or str(item.dtype)
+                    return item.tobytes()
+                case _:
                     raise TypeError(
                         "Data generator items must be strings, raw bytes/bytearrays, or numpy arrays."
                     )
 
-                buffer.extend(item_bytes)
-                if separator:
-                    buffer.extend(separator)
-
-                while len(buffer) >= block_size:
-                    yield bytes(buffer[:block_size])
-                    del buffer[:block_size]
-
-            # Flush trailing residual blocks with padding
-            if len(buffer) > 0:
-                pad_len = block_size - len(buffer)
-                if separator:
-                    pad_bytes = (separator * (pad_len // len(separator) + 1))[:pad_len]
-                else:
-                    pad_bytes = b"\x00" * pad_len
-
-                buffer.extend(pad_bytes)
-                yield bytes(buffer)
+        block_stream = _uniform_block_generator(
+            data_generator, block_size, encode_item,
+            sep_bytes=separator,
+            pad_func=(lambda pad_len: (separator * (pad_len // len(separator) + 1))[:pad_len]) if separator else None,
+        )
 
         # Call underlying write orchestrator
         self._write_orchestrator(
-            uniform_block_generator(),
+            block_stream,
             max_shard_bytes,
             lambda: detected_dtype or "uint8",
         )
@@ -451,7 +452,7 @@ class Roxxel:
     def _write_orchestrator(
         self, block_stream, max_shard_bytes=None, get_dtype=lambda: "uint8"
     ):
-        base_path = self.filepaths[0] if len(self.filepaths) > 0 else self.raw_filepath
+        base_path = self._base_path
         if max_shard_bytes is None:
             if "*" in base_path or "?" in base_path:
                 base_path = base_path.replace("*", "base").replace("?", "base")
@@ -482,31 +483,9 @@ class Roxxel:
             if last_shard_size < max_shard_bytes:
                 current_shard_path = last_shard_path
                 shard_idx -= 1
-
-                if last_shard_size >= 32:
-                    with open(current_shard_path, "rb") as f:
-                        f.seek(last_shard_size - 32)
-                        footer_block = f.read(32)
-                        total_records, raw_data_size, dtype_bytes, file_signature = (
-                            struct.unpack("<qq8s8s", footer_block)
-                        )
-
-                    if file_signature == b"ROXXEL02":
-                        with open(current_shard_path, "rb") as f:
-                            f.seek(raw_data_size)
-                            end_offsets = np.fromfile(
-                                f, dtype="<i8", count=total_records
-                            ).tolist()
-
-                        with open(current_shard_path, "r+b") as f:
-                            f.truncate(raw_data_size)
-                    else:
-                        current_shard_path = f"{base_name}_{shard_idx:04d}.rox"
-                        end_offsets = []
-                        raw_data_size = 0
-                else:
+                end_offsets, raw_data_size = self._strip_existing_footer(last_shard_path)
+                if not end_offsets:
                     current_shard_path = f"{base_name}_{shard_idx:04d}.rox"
-                    end_offsets = []
                     raw_data_size = 0
             else:
                 current_shard_path = f"{base_name}_{shard_idx:04d}.rox"
@@ -554,38 +533,9 @@ class Roxxel:
             )
 
     def _write_single_file(self, path, block_stream, get_dtype=lambda: "uint8"):
-        end_offsets = []
-        raw_data_size = 0
-
-        if os.path.exists(path):
-            total_file_bytes = os.path.getsize(path)
-            if total_file_bytes >= 32:
-                with open(path, "rb") as f:
-                    f.seek(total_file_bytes - 32)
-                    footer_block = f.read(32)
-                    total_records, raw_data_size, dtype_bytes, file_signature = (
-                        struct.unpack("<qq8s8s", footer_block)
-                    )
-
-                if file_signature == b"ROXXEL02":
-                    print(f"♻️ Found existing archive. Stripping index and footer...")
-                    with open(path, "rb") as f:
-                        f.seek(raw_data_size)
-                        end_offsets = np.fromfile(
-                            f, dtype="<i8", count=total_records
-                        ).tolist()
-
-                    with open(path, "r+b") as f:
-                        f.truncate(raw_data_size)
-                else:
-                    print(
-                        "⚠️ Invalid signature in existing archive. Overwriting/starting fresh..."
-                    )
-                    end_offsets = []
-                    raw_data_size = 0
-            else:
-                end_offsets = []
-                raw_data_size = 0
+        end_offsets, raw_data_size = self._strip_existing_footer(path)
+        if end_offsets:
+            print(f"♻️ Found existing archive. Stripping index and footer...")
 
         current_offset = raw_data_size
         # Truncate file to 0 if starting fresh or overwriting an invalid archive
@@ -603,12 +553,7 @@ class Roxxel:
 
     def _finalize_shard(self, path, end_offsets, raw_data_size, dtype="uint8"):
         total_records = len(end_offsets)
-        # Pad or truncate dtype to exactly 8 bytes
-        dtype_bytes = dtype.encode("utf-8")
-        if len(dtype_bytes) < 8:
-            dtype_bytes = dtype_bytes + b"\x00" * (8 - len(dtype_bytes))
-        elif len(dtype_bytes) > 8:
-            dtype_bytes = dtype_bytes[:8]
+        dtype_bytes = dtype.encode("utf-8").ljust(8, b"\x00")[:8]
 
         with open(path, "ab") as f:
             np.array(end_offsets, dtype="<i8").tofile(f)
@@ -871,182 +816,158 @@ class Roxxel:
             An iterator yielding JAX device arrays.
         """
         if mix_datasets and weights:
-            # Check that keys match
-            all_datasets = {"self": self}
-            all_datasets.update(mix_datasets)
+            return self._stream_mixed(seq_len, batch_size, seed, start_step, completed_phases, total_steps, dtype, mesh, data_sharding, mix_datasets, weights, prefetch_size)
+        return self._stream_single(seq_len, batch_size, seed, start_step, completed_phases, total_steps, dtype, mesh, data_sharding, prefetch_size)
 
-            if set(all_datasets.keys()) != set(weights.keys()):
-                raise ValueError(
-                    "mix_datasets/self and weights must have matching keys."
-                )
+    def _stream_mixed(
+        self,
+        seq_len: int,
+        batch_size: int,
+        seed: int,
+        start_step: int = 0,
+        completed_phases: list = None,
+        total_steps: int = None,
+        dtype=np.int32,
+        mesh=None,
+        data_sharding=None,
+        mix_datasets: dict = None,
+        weights: dict = None,
+        prefetch_size: int = 4,
+    ) -> RoxxelStream:
+        # Check that keys match
+        all_datasets = {"self": self}
+        all_datasets.update(mix_datasets)
 
-            names = list(all_datasets.keys())
-
-            # Determine total bytes for each dataset
-            dataset_bytes = []
-            for name in names:
-                ds = all_datasets[name]
-                if not ds._is_open:
-                    ds.open()
-                compile_block_size = len(ds[0])
-                total_bytes = len(ds) * compile_block_size
-                dataset_bytes.append(total_bytes)
-
-            # We use a deterministic RNG for the entire simulation
-            rng_sim = np.random.default_rng(seed)
-
-            # Track remaining bytes for each dataset
-            rem_bytes = {name: dataset_bytes[names.index(name)] for name in names}
-
-            # We track local steps completed by each dataset in each phase
-            local_completed_phases = {name: [] for name in names}
-            local_start_steps = {name: 0 for name in names}
-
-            # List of historical phases plus the current phase up to start_step
-            phases_to_simulate = []
-            if completed_phases:
-                for p_steps, p_batch_size, p_seq_len in completed_phases:
-                    phases_to_simulate.append((p_steps, p_batch_size, p_seq_len, False))
-            # Add the current phase up to start_step
-            current_phase_steps = (
-                start_step - sum(p[0] for p in completed_phases)
-                if completed_phases
-                else start_step
+        if set(all_datasets.keys()) != set(weights.keys()):
+            raise ValueError(
+                "mix_datasets/self and weights must have matching keys."
             )
-            if current_phase_steps > 0:
-                phases_to_simulate.append(
-                    (current_phase_steps, batch_size, seq_len, True)
-                )
 
-            # Run the step-by-step simulation
-            for p_steps, p_batch_size, p_seq_len, is_current in phases_to_simulate:
-                p_bytes_per_step = {}
-                for name in names:
-                    ds = all_datasets[name]
-                    native_dtype_name = getattr(ds, "dtype", "uint8")
-                    el_size = np.dtype(native_dtype_name).itemsize
-                    p_bytes_per_step[name] = p_batch_size * p_seq_len * el_size
+        names = list(all_datasets.keys())
 
-                phase_counts = {name: 0 for name in names}
+        # Determine total bytes for each dataset
+        dataset_bytes = []
+        for name in names:
+            ds = all_datasets[name]
+            if not ds._is_open:
+                ds.open()
+            compile_block_size = len(ds[0])
+            total_bytes = len(ds) * compile_block_size
+            dataset_bytes.append(total_bytes)
 
-                for t in range(p_steps):
-                    active_names = [
-                        name
-                        for name in names
-                        if rem_bytes[name] >= p_bytes_per_step[name]
-                    ]
-                    if not active_names:
-                        break
+        # We use a deterministic RNG for the entire simulation
+        rng_sim = np.random.default_rng(seed)
 
-                    if len(active_names) > 1:
-                        active_weights = np.array(
-                            [weights[name] for name in active_names], dtype=np.float64
-                        )
-                        sum_w = active_weights.sum()
-                        if sum_w <= 0:
-                            break
-                        active_probs = active_weights / sum_w
-                        chosen_name = rng_sim.choice(active_names, p=active_probs)
-                    else:
-                        chosen_name = active_names[0]
+        # Track remaining bytes for each dataset
+        rem_bytes = {name: dataset_bytes[names.index(name)] for name in names}
 
-                    rem_bytes[chosen_name] -= p_bytes_per_step[chosen_name]
-                    phase_counts[chosen_name] += 1
+        # We track local steps completed by each dataset in each phase
+        local_completed_phases = {name: [] for name in names}
+        local_start_steps = {name: 0 for name in names}
 
-                if is_current:
-                    for name in names:
-                        local_start_steps[name] = phase_counts[name]
-                else:
-                    for name in names:
-                        local_completed_phases[name].append(
-                            (phase_counts[name], p_batch_size, p_seq_len)
-                        )
+        # List of historical phases plus the current phase up to start_step
+        phases_to_simulate = []
+        if completed_phases:
+            for p_steps, p_batch_size, p_seq_len in completed_phases:
+                phases_to_simulate.append((p_steps, p_batch_size, p_seq_len, False))
+        # Add the current phase up to start_step
+        current_phase_steps = (
+            start_step - sum(p[0] for p in completed_phases)
+            if completed_phases
+            else start_step
+        )
+        if current_phase_steps > 0:
+            phases_to_simulate.append(
+                (current_phase_steps, batch_size, seq_len, True)
+            )
 
-            # 4. Instantiate underlying streams recursively
-            local_streams = {}
-            for i, name in enumerate(names):
-                local_streams[name] = all_datasets[name].stream(
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    seed=seed + i + 1,
-                    start_step=local_start_steps[name],
-                    completed_phases=local_completed_phases[name],
-                    total_steps=None,
-                    dtype=dtype,
-                    mesh=mesh,
-                    data_sharding=data_sharding,
-                    mix_datasets=None,
-                    weights=None,
-                    prefetch_size=0,  # Disable prefetching on internal streams to save CPU threads!
-                )
+        # Run the step-by-step simulation
+        for p_steps, p_batch_size, p_seq_len, is_current in phases_to_simulate:
+            p_bytes_per_step = _dataset_bytes_per_step(names, all_datasets, p_batch_size, p_seq_len)
 
-            # 5. Determine the remaining steps and the active choices sequence
-            cur_bytes_per_step = {}
-            for name in names:
-                ds = all_datasets[name]
-                native_dtype_name = getattr(ds, "dtype", "uint8")
-                el_size = np.dtype(native_dtype_name).itemsize
-                cur_bytes_per_step[name] = batch_size * seq_len * el_size
+            phase_counts = {name: 0 for name in names}
 
-            # Count total available steps without materializing the choice list
-            rng_state_snapshot = rng_sim.bit_generator.state
-            rem_bytes_snapshot = dict(rem_bytes)
-            step_limit = total_steps if total_steps is not None else float("inf")
-            counted_steps = 0
-
-            while counted_steps < step_limit:
-                active_names = [
-                    name
-                    for name in names
-                    if rem_bytes[name] >= cur_bytes_per_step[name]
-                ]
-                if not active_names:
+            for t in range(p_steps):
+                chosen_name = _weighted_choice(names, weights, rem_bytes, p_bytes_per_step, rng_sim)
+                if chosen_name is None:
                     break
-                if len(active_names) > 1:
-                    active_weights = np.array(
-                        [weights[name] for name in active_names], dtype=np.float64
+                rem_bytes[chosen_name] -= p_bytes_per_step[chosen_name]
+                phase_counts[chosen_name] += 1
+
+            if is_current:
+                for name in names:
+                    local_start_steps[name] = phase_counts[name]
+            else:
+                for name in names:
+                    local_completed_phases[name].append(
+                        (phase_counts[name], p_batch_size, p_seq_len)
                     )
-                    sum_w = active_weights.sum()
-                    if sum_w <= 0:
-                        break
-                    active_probs = active_weights / sum_w
-                    chosen_name = rng_sim.choice(active_names, p=active_probs)
-                else:
-                    chosen_name = active_names[0]
-                rem_bytes[chosen_name] -= cur_bytes_per_step[chosen_name]
-                counted_steps += 1
-            total_steps = counted_steps
 
-            # 6. Lazy generator — replays the same RNG sequence without storing all choices
-            def mix_generator():
-                rng_replay = np.random.default_rng(0)
-                rng_replay.bit_generator.state = rng_state_snapshot
-                rem = dict(rem_bytes_snapshot)
-                for _ in range(total_steps):
-                    active_names = [
-                        name for name in names if rem[name] >= cur_bytes_per_step[name]
-                    ]
-                    if not active_names:
-                        return
-                    if len(active_names) > 1:
-                        active_weights = np.array(
-                            [weights[name] for name in active_names], dtype=np.float64
-                        )
-                        sum_w = active_weights.sum()
-                        if sum_w <= 0:
-                            return
-                        active_probs = active_weights / sum_w
-                        chosen_name = rng_replay.choice(active_names, p=active_probs)
-                    else:
-                        chosen_name = active_names[0]
-                    rem[chosen_name] -= cur_bytes_per_step[chosen_name]
-                    try:
-                        yield next(local_streams[chosen_name])
-                    except StopIteration:
-                        return
+        # Instantiate underlying streams recursively
+        local_streams = {}
+        for i, name in enumerate(names):
+            local_streams[name] = all_datasets[name].stream(
+                seq_len=seq_len,
+                batch_size=batch_size,
+                seed=seed + i + 1,
+                start_step=local_start_steps[name],
+                completed_phases=local_completed_phases[name],
+                total_steps=None,
+                dtype=dtype,
+                mesh=mesh,
+                data_sharding=data_sharding,
+                mix_datasets=None,
+                weights=None,
+                prefetch_size=0,
+            )
 
-            return RoxxelStream(mix_generator(), total_steps, prefetch_size)
+        # Determine the remaining steps and the active choices sequence
+        cur_bytes_per_step = _dataset_bytes_per_step(names, all_datasets, batch_size, seq_len)
 
+        # Count total available steps without materializing the choice list
+        rng_state_snapshot = rng_sim.bit_generator.state
+        rem_bytes_snapshot = dict(rem_bytes)
+        step_limit = total_steps if total_steps is not None else float("inf")
+        counted_steps = 0
+
+        while counted_steps < step_limit:
+            chosen_name = _weighted_choice(names, weights, rem_bytes, cur_bytes_per_step, rng_sim)
+            if chosen_name is None:
+                break
+            rem_bytes[chosen_name] -= cur_bytes_per_step[chosen_name]
+            counted_steps += 1
+        total_steps = counted_steps
+
+        # Lazy generator — replays the same RNG sequence without storing all choices
+        def mix_generator():
+            rng_replay = np.random.default_rng(0)
+            rng_replay.bit_generator.state = rng_state_snapshot
+            rem = dict(rem_bytes_snapshot)
+            for _ in range(total_steps):
+                chosen_name = _weighted_choice(names, weights, rem, cur_bytes_per_step, rng_replay)
+                if chosen_name is None:
+                    return
+                rem[chosen_name] -= cur_bytes_per_step[chosen_name]
+                try:
+                    yield next(local_streams[chosen_name])
+                except StopIteration:
+                    return
+
+        return RoxxelStream(mix_generator(), total_steps, prefetch_size)
+
+    def _stream_single(
+        self,
+        seq_len: int,
+        batch_size: int,
+        seed: int,
+        start_step: int = 0,
+        completed_phases: list = None,
+        total_steps: int = None,
+        dtype=np.int32,
+        mesh=None,
+        data_sharding=None,
+        prefetch_size: int = 4,
+    ) -> RoxxelStream:
         total_blocks = len(self)
         if total_blocks == 0:
             raise ValueError("Roxxel database is empty or not opened.")
@@ -1075,7 +996,6 @@ class Roxxel:
         if completed_phases:
             for p_steps, p_batch_size, p_seq_len in completed_phases:
                 if start_step < current_step_accumulator + p_steps:
-                    # The start_step resides within this historical phase!
                     steps_in_this_phase = start_step - current_step_accumulator
                     total_bytes_to_skip += (
                         steps_in_this_phase * p_batch_size * p_seq_len * element_size
@@ -1084,14 +1004,12 @@ class Roxxel:
                     phase_found = True
                     break
                 else:
-                    # This historical phase was fully completed
                     total_bytes_to_skip += (
                         p_steps * p_batch_size * p_seq_len * element_size
                     )
                     current_step_accumulator += p_steps
 
         if not phase_found:
-            # The start_step resides in the current phase
             steps_in_current_phase = start_step - current_step_accumulator
             total_bytes_to_skip += steps_in_current_phase * total_bytes_per_batch
 
@@ -1105,7 +1023,6 @@ class Roxxel:
                 f"⏭️ Roxxel instantly jumped past {consumed_blocks} blocks. Resuming at global step {start_step}."
             )
 
-        # Determine the total remaining steps for this stream session context window
         total_dataset_bytes = total_blocks * compile_block_size
         remaining_bytes = max(0, total_dataset_bytes - total_bytes_to_skip)
         max_possible_steps = remaining_bytes // total_bytes_per_batch
@@ -1115,7 +1032,6 @@ class Roxxel:
         else:
             total_steps = min(total_steps, max_possible_steps)
 
-        # Always construct and use JAX data sharding for device array streaming
         if mesh is None or data_sharding is None:
             mesh, data_sharding = _get_default_sharding()
 
@@ -1123,9 +1039,8 @@ class Roxxel:
 
         def batch_generator():
             record_ptr = 0
-            leftover = None  # (memmap_view, byte_offset) — view-based, zero-copy
+            leftover = None
 
-            # Pre-fill leftover from the initial remainder_bytes skip
             if remainder_bytes > 0 and record_ptr < len(global_indices):
                 idx = global_indices[record_ptr]
                 raw_slice = self[int(idx)]
@@ -1164,9 +1079,6 @@ class Roxxel:
                         leftover = (raw_slice, n)
                     record_ptr += 1
 
-                # Interpret the byte buffer as the storage dtype, then convert to training dtype.
-                # Always call .astype() to ensure a fresh copy so the reused batch_buffer
-                # cannot corrupt previously yielded batches on CPU (where JAX shares memory).
                 try:
                     flat_tokens = batch_buffer.view(native_dtype).astype(dtype)
                 except ValueError:
