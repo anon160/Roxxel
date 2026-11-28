@@ -4,8 +4,8 @@ A memory-mapped dataloader, async checkpointer, and logging trainer for pre-trai
 
 Roxxel handles the parts of a training run that tend to eat your time: streaming a large tokenized dataset without loading it into Python memory, resuming exactly where you stopped, switching sequence length and batch size mid-run, and not losing a run to a NaN. It is small enough to read in an afternoon.
 
-**Status:** In active development. Core behavior is verified by the unit and integration test suite ([tests/test_roxxel.py](tests/test_roxxel.py)).
-**Tested on:** Single-device CPU JAX in the test suite. Multi-host support is designed in (via `jax.make_array_from_process_local_data` and rank-0 logging) but not yet tested on multi-host TPU/GPU pods.
+**Status:** `Roxxel`'s `.rox` dataloader was used to pre-train [Xenron-50M](https://huggingface.co/Anon170/xenron-50m) (50.15M parameters on 1.00B tokens). `Trainer`, `Curriculum`, `Checkpointer`, and `Logger` are verified by the unit and integration test suite ([tests/test_roxxel.py](tests/test_roxxel.py)).
+**Tested on:** `Roxxel` dataloader tested on 2× NVIDIA T4 GPUs (Kaggle) and single-device CPU JAX; `Trainer` tested on single-device CPU JAX. Multi-host support is designed in (via `jax.make_array_from_process_local_data` and rank-0 logging) but not yet tested on multi-host TPU/GPU pods.
 
 ## What it does
 
@@ -99,11 +99,15 @@ trainer.run()
 
 ## Example: training a language model
 
-No full language-modeling run or loss curve is published in this repository yet.
+[Xenron-50M](https://huggingface.co/Anon170/xenron-50m) uses `Roxxel` (`.rox` streaming via `Roxxel.stream`) to pre-train a 50.15M-parameter Llama-style decoder-only Transformer from scratch:
 
-## Benchmarks
+- **Model:** 50.15M parameters (`13` layers, `512` dim, `8` heads, `1024` context length, FP16 mixed precision)
+- **Dataset:** ~1.00B tokens (`999,997,440` tokens) of FineWeb-Edu
+- **Hardware:** 2× NVIDIA T4 GPUs (Kaggle)
+- **Throughput & Time:** `36,663.6 tok/s` average, ~7h 35m pure train time (`61,035` steps, `batch_size = 16`)
+- **Result:** Best `val_loss = 3.2412` (`val_ppl = 25.57`) at step 60,000; final `val_loss = 3.2427` (`val_ppl = 25.60`) at step 61,035
 
-Throughput, resident memory, and resume-time benchmarks against Grain, HuggingFace `datasets`, or `tf.data` have not been run yet.
+Note: The Xenron-50M pre-training script uses `Roxxel` directly with a custom `jax.pmap` training loop rather than `roxxel.Trainer`.
 
 ## Resume correctness
 
