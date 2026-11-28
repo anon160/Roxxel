@@ -1,53 +1,65 @@
-# Roxxel 🚀 
+# Roxxel
 
-**Zero-RAM JAX Dataloader, Asynchronous Checkpointer & Logging Trainer for Flax NNX**
+A memory-mapped dataloader, async checkpointer, and logging trainer for pre-training with JAX and Flax NNX.
 
-Roxxel is a zero-RAM, ultra-lightweight, and exceptionally fast dataset manager and pre-training orchestrator designed specifically for distributed JAX/Flax NNX clusters. 
+Roxxel handles the parts of a training run that tend to eat your time: streaming a large tokenized dataset without loading it into Python memory, resuming exactly where you stopped, switching sequence length and batch size mid-run, and not losing a run to a NaN. It is small enough to read in an afternoon.
 
-By utilizing virtualized POSIX memory-mapped dataset sharding, background asynchronous Orbax checkpointing, and thread-safe distributed logging, Roxxel completely does away with heavy, complex, and over-engineered training frameworks.
+**Status:** In active development. Core behavior is verified by the unit and integration test suite ([tests/test_roxxel.py](tests/test_roxxel.py)).
+**Tested on:** Single-device CPU JAX in the test suite. Multi-host support is designed in (via `jax.make_array_from_process_local_data` and rank-0 logging) but not yet tested on multi-host TPU/GPU pods.
 
----
+## What it does
 
-## 🌟 Key Features
+**Dataloader**
+- **Memory-mapped datasets.** Datasets are mapped with `numpy.memmap`, so Python heap usage stays small regardless of dataset size. Pages are served by the OS page cache.
+- **Streaming onto device layouts.** Batches are chunked, shuffled at the block level, prefetched on a background thread, and placed onto your `NamedSharding` mesh with `jax.make_array_from_process_local_data`. `len(stream)` gives the exact step count.
+- **Resume by offset.** Streaming can restart from any step index using stored binary offsets in the shard index table, with no replay of skipped batches.
+- **Dtype detection.** `int16`/`int32` token IDs (via tokenizer vocab size), NumPy array dtypes (e.g., `int32`, `float32`), and `uint8` text/bytes are recorded in the `.rox` footer on write and decoded on read.
+- **Dataset blending.** Mix a primary dataset with secondary datasets by weight. If one runs out mid-phase, it is dropped and the remaining weights are re-normalized.
+- **Curriculum phases.** Change sequence length and batch size at exact step boundaries.
 
-- **OS-Level Memory Mapping (`mmap`)**: Maps multi-terabyte datasets directly into virtual memory via the operating system's kernel page cache. Consumes exactly **0 bytes of Python RAM** for dataset storage.
-- **Unified Causal Streaming**: Automatically chunks, shuffles, and loads batches directly onto JAX device layouts (`jax.make_array_from_process_local_data`) using your Named Sharding mesh. Exposes the exact step count (`len(stream)`).
-- **Instant Offset Seeking**: Resumes streaming from any step index in under 1 millisecond using binary offsets—completely skipping the need to execute slow dummy fast-forward loops.
-- **Dynamic Dtype Auto-Detection**: Detects datatypes (e.g. `int32` token IDs, `float32` arrays, or raw text bytes) on compilation, writes them in a backward-compatible format, and decodes them perfectly on read.
-- **Multi-Dataset Blending / Mixing**: Blends a primary dataset with multiple secondary datasets using weight ratios. Automatically handles dataset exhaustion mid-phase by re-normalizing weights on the fly.
-- **Curriculum Schedule Timelines**: Supports dynamic sequence length extension (e.g., shifting from 1K to 32K context windows) and batch size changes at precise training step boundaries.
-- **Topology-Agnostic Checkpointing**: Offloads PyTree serialization asynchronously to background threads via Orbax Checkpoint Manager. Restores parameters natively using abstract templates, meaning model definition changes do not break older saved weights.
-- **Multi-Host TPU/GPU Pod Safety**: Restrictions ensure only Rank 0 writes stdout prints, system logs, and metrics CSV files, avoiding multi-process locking contention and terminal clutter.
+**Trainer**
+- **Compiles your train step.** `Trainer` wraps your loss in `nnx.jit` and `nnx.value_and_grad` (or `optax.microbatching.microbatch` when `grad_accum_steps > 1`).
+- **Flexible loss return.** `loss_fn(model, batch)` can return a scalar, a `(loss, aux_dict)` tuple, or a dict such as `{"loss": ...}`. The scalar loss is differentiated and auxiliary scalar metrics are logged.
+- **Bundled state.** Model, optimizer, and step counter are tracked together in `ModelState`, so there is no `TrainState` boilerplate.
+- **NaN guard.** At logging and checkpoint intervals (and via `jax.debug.callback` inside `train_step`), the materialized loss is checked and the run stops with a `ValueError` on NaN.
+- **Stream swapping.** At phase transitions, the active stream is closed and replaced with the next phase's stream, and `jax.clear_caches()` frees compiled programs for the previous shape.
 
----
+**Checkpointing and logging**
+- **Async checkpoints.** PyTree serialization runs in background threads through Orbax's `CheckpointManager`. Restores use `nnx.eval_shape` abstract templates; restored PyTree leaves must still match the initialized model/optimizer structure.
+- **Rank-0 logging.** Only rank 0 (`jax.process_index() == 0`) updates the `tqdm` progress bar, prints messages to stdout, and writes `metrics.csv` when `log_dir` is set.
+- **Crash-safe flush.** On an uncaught exception, `Logger` prints the stack trace to `stderr` and flushes and closes `metrics.csv` on rank 0 before re-raising.
 
-## 🤖 What Roxxel Handles Automatically (So You Don't Have To)
+Passing `save_path="./run"` sets up checkpoints in `run/checkpoints` and `metrics.csv` in `run/`.
 
-Roxxel was engineered to remove the friction of writing accelerator-optimized JAX code. It handles the following tasks automatically under the hood:
+## Installation
 
-1. **JIT Train Step Compilation**: On initialization, `Trainer` automatically compiles your JIT training step (`@nnx.jit`). You don't need to write or trace JAX functions manually.
-2. **Loss Unpacking & Wrapping**: If your loss function returns a tuple/list (like `(loss, aux_data)`) or a dictionary (like `{"loss": loss, "perplexity": ppl}`), Roxxel automatically extracts the scalar loss for gradients (`nnx.value_and_grad`), avoiding compiler crashes.
-3. **Auto-Initialized ModelState**: You don't have to write state wrapper boilerplate (e.g. `TrainState` classes). The trainer dynamically bundles your model, optimizer, and training step counter.
-4. **Auto-Initialized Checkpointer & Logger**: If you pass a folder path to the `save_path` parameter, Roxxel automatically initializes the asynchronous Orbax Checkpointer and multi-threaded Logger under that directory, saving checkpoints in `save_path/checkpoints` and logs directly in `save_path`.
-5. **Dynamic Stream Re-instantiation**: During curriculum phase transitions (e.g. when sequence length changes), Roxxel automatically closes the active stream, computes completed offsets, and swaps the dataset streams instantly.
-6. **Exhaustion Re-normalization**: If one of your mixed datasets runs out of records mid-training, Roxxel removes it from the choice pool and re-normalizes the weights of the remaining active datasets to prevent training stalls.
-7. **Crash-Safe Log Flushing**: In the event of an OOM, crash, or exception, the logger intercepts the exception, logs the stack trace to the system log, and flushes all pending file and stdout writes before bubbling the error.
-8. **Asynchronous NaN Loss Guard**: The trainer periodically checks the materialized loss value at logging or checkpointing intervals. If a NaN is detected, it immediately throws a `ValueError` to halt the run and prevent compute budget waste on divergent parameters.
-
----
-
-## 📦 Installation
-
-To install Roxxel:
 ```bash
 pip install roxxel
 ```
 
----
+Requires: Python >=3.11, JAX >=0.10.1, Flax >=0.12.7, Optax >=0.2.8, Orbax Checkpoint >=0.11.40, NumPy >=1.20.0, tqdm >=4.65.0. (Optional: `tokenizers>=0.15.0` to load HuggingFace tokenizers by name.)
 
-## 🚀 Quick Start Cookbook
+## Preparing a dataset
 
-Here is a complete, zero-boilerplate example showing how to initialize a model, define a curriculum schedule, and execute pre-training using the consolidated `Trainer`:
+Roxxel reads `.rox` files. To create them from your data:
+
+```python
+from roxxel import Roxxel
+
+rox = Roxxel("./wiki_tokens_*.rox")
+
+# Option 1: Tokenize raw text on the fly with a HuggingFace tokenizer
+rox.write(texts, tokenizer="gpt2", block_size=4096, max_shard_bytes=512 * 1024 * 1024)
+
+# Option 2: Pack pre-tokenized NumPy arrays (e.g., int32)
+rox.write(token_arrays, block_size=4096, max_shard_bytes=512 * 1024 * 1024)
+```
+
+Each `.rox` file packs records into fixed `block_size`-byte blocks followed by an `int64` offset table and a 32-byte `ROXXEL02` footer. When `max_shard_bytes` is set, output is split into numbered shards such as `wiki_tokens_0000.rox`, `wiki_tokens_0001.rox`, etc.
+
+## Quick start
+
+This is a smoke test with a single linear layer and MSE loss. It verifies the pipeline end to end and is not a language-modeling recipe.
 
 ```python
 import jax
@@ -55,29 +67,24 @@ import optax
 from flax import nnx
 from roxxel import Roxxel, Curriculum, Trainer
 
-# 1. Initialize Flax NNX model and optimizer
-model = nnx.Linear(10, 5, rngs=nnx.Rngs(42))
-tx = optax.sgd(0.01)
-optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
+model = nnx.Linear(1, 1, rngs=nnx.Rngs(42))
+optimizer = nnx.Optimizer(model, optax.sgd(0.01), wrt=nnx.Param)
 
-# 2. Define the curriculum (e.g., Phase 1: 1000 steps, Phase 2: 500 steps)
 phases = [
     {"steps": 1000, "batch_size": 16, "seq_len": 128},
-    {"steps": 500, "batch_size": 4, "seq_len": 512}
+    {"steps": 500,  "batch_size": 4,  "seq_len": 512},
 ]
 curriculum = Curriculum(
-    primary_streamer=Roxxel("./wiki_tokens_*.rox"), 
-    phases=phases
+    primary_streamer=Roxxel("./wiki_tokens_*.rox"),
+    phases=phases,
 )
 
-# 3. Define the loss function
 def loss_fn(model, batch):
-    logits = model(batch[:, :-1].astype(jax.numpy.float32))
-    targets = batch[:, 1:].astype(jax.numpy.float32)
+    x = batch[:, :-1, None].astype(jax.numpy.float32)
+    targets = batch[:, 1:, None].astype(jax.numpy.float32)
+    logits = model(x)
     return jax.numpy.mean((logits - targets) ** 2)
 
-# 4. Initialize the Trainer
-# Setting save_path automatically initializes Checkpointer, Logger, and ModelState
 trainer = Trainer(
     model=model,
     optimizer=optimizer,
@@ -85,27 +92,39 @@ trainer = Trainer(
     loss_fn=loss_fn,
     save_path="./run_delta",
     checkpoint_every=100,
-    log_every=10
+    log_every=10,
 )
-
-# 5. Run curriculum training
 trainer.run()
 ```
 
----
+## Example: training a language model
 
-## 📖 Learn More
+No full language-modeling run or loss curve is published in this repository yet.
 
-For complete documentation, design guides, and API specs, visit the [Roxxel Documentation Site](https://anon160.github.io/Roxxel/):
-- **[Why Roxxel?](https://anon160.github.io/Roxxel/why_roxxel/)**: Design philosophy and comparisons to PyTorch/TensorFlow dataloaders.
-- **[End-to-End Tutorial](https://anon160.github.io/Roxxel/tutorial/)**: Full cookbook with hardware sharding and dataset blending.
-- **[Dataloader & Streaming](https://anon160.github.io/Roxxel/dataloader_and_streaming/)**: Deep dive into block virtualization and streams.
-- **[Curriculum Blending](https://anon160.github.io/Roxxel/curriculum/)**: How to mix datasets and define phases.
-- **[Trainer Orchestration](https://anon160.github.io/Roxxel/trainer/)**: Full Trainer and ModelState specifications.
-- **[Asynchronous Checkpointing](https://anon160.github.io/Roxxel/checkpointing/)**: Orbax asynchronous serialization details.
-- **[Asynchronous Logging](https://anon160.github.io/Roxxel/logging/)**: Rank-zero queue writing details.
+## Benchmarks
 
----
+Throughput, resident memory, and resume-time benchmarks against Grain, HuggingFace `datasets`, or `tf.data` have not been run yet.
 
-## ⚖️ License
-MIT License. Feel free to use, modify, and distribute.
+## Resume correctness
+
+Verified in `test_strict_resumption_determinism` ([tests/test_roxxel.py](tests/test_roxxel.py)): an uninterrupted 6-step run is compared against a run stopped at step 3, restored from the Orbax checkpoint, and resumed to step 6. Final model weights and step counters match bit-for-bit (`np.testing.assert_array_equal`).
+
+## Supported and not yet supported
+
+| Feature | Status |
+|---|---|
+| Single-device training | Yes |
+| Multi-host TPU/GPU | Untested (designed in, not yet run on multi-host pods) |
+| Gradient accumulation | Yes (via `grad_accum_steps` and `optax.microbatching`) |
+| Mixed precision | Not built in (handled in user model/loss) |
+| Learning-rate schedules | Via Optax |
+| Evaluation loops | Basic (`eval_fn` callback; no built-in eval dataloader) |
+| FSDP-style parameter sharding | Not built in (data-parallel `NamedSharding` for batches) |
+
+## Why not an existing framework?
+
+Roxxel is a small, readable alternative when you want simple `.rox` binary shards, deterministic offset-based curriculum phase changes, and a minimal Flax NNX training loop without the configuration surface of larger frameworks like Grain or MaxText. It deliberately leaves out distributed parameter sharding, built-in eval loops, and experiment-tracking backends.
+
+## License
+
+MIT

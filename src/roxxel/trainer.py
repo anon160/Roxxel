@@ -14,6 +14,18 @@ def _host_check_nan(loss_val, step_val):
     if math.isnan(loss_val):
         raise ValueError(f"NaN loss detected asynchronously at step {int(step_val)}!")
 
+
+def _unpack_loss_output(output):
+    """Normalizes scalar, (loss, aux), or dict loss_fn outputs into (loss, aux_dict)."""
+    if isinstance(output, tuple):
+        loss, aux = output
+        return loss, aux if isinstance(aux, dict) else {}
+    if isinstance(output, dict):
+        loss = output["loss"]
+        aux = {k: v for k, v in output.items() if k != "loss"}
+        return loss, aux
+    return output, {}
+
 class Curriculum:
     """
     Manages the multi-phase training curriculum and dataset blending streams.
@@ -181,13 +193,17 @@ class Trainer:
                 
                 def loss_fn(model_state, micro_batch):
                     m = nnx.merge(graphdef, model_state)
-                    return self.loss_fn(m, micro_batch)
+                    return _unpack_loss_output(self.loss_fn(m, micro_batch))
                     
-                val_grad_fn = jax.value_and_grad(loss_fn, argnums=0)
+                val_grad_fn = jax.value_and_grad(loss_fn, argnums=0, has_aux=True)
                 
                 def scaled_fn(model_state, micro_batch):
-                    loss, grads = val_grad_fn(model_state, micro_batch)
-                    return loss / grad_accum_steps, jax.tree.map(lambda g: g / grad_accum_steps, grads)
+                    (loss, aux), grads = val_grad_fn(model_state, micro_batch)
+                    return (
+                        loss / grad_accum_steps,
+                        jax.tree.map(lambda a: a / grad_accum_steps, aux),
+                        jax.tree.map(lambda g: g / grad_accum_steps, grads),
+                    )
                     
                 micro_fn = optax.microbatching.microbatch(
                     scaled_fn,
@@ -195,28 +211,29 @@ class Trainer:
                     microbatch_size=batch.shape[0] // grad_accum_steps,
                     accumulator=(
                         optax.microbatching.AccumulationType.SUM,
-                        optax.microbatching.AccumulationType.SUM
+                        optax.microbatching.AccumulationType.SUM,
+                        optax.microbatching.AccumulationType.SUM,
                     )
                 )
                 
-                loss, grads = micro_fn(model_state, batch)
+                loss, aux, grads = micro_fn(model_state, batch)
                 
                 # Register JAX-native NaN check callback
                 jax.debug.callback(_host_check_nan, loss, state.step[...])
 
                 _apply_update(state, grads)
-                return {"loss": loss, "ppl": jnp.exp(loss)}
+                return {**aux, "loss": loss, "ppl": jnp.exp(loss)}
             else:
                 def loss_fn_wrap(model):
-                    return self.loss_fn(model, batch)
+                    return _unpack_loss_output(self.loss_fn(model, batch))
 
-                loss, grads = nnx.value_and_grad(loss_fn_wrap)(state.model)
+                (loss, aux), grads = nnx.value_and_grad(loss_fn_wrap, has_aux=True)(state.model)
 
                 # Register JAX-native NaN check callback
                 jax.debug.callback(_host_check_nan, loss, state.step[...])
 
                 _apply_update(state, grads)
-                return {"loss": loss, "ppl": jnp.exp(loss)}
+                return {**aux, "loss": loss, "ppl": jnp.exp(loss)}
             
         self.train_step_fn = train_step
 
@@ -367,18 +384,29 @@ class Trainer:
                         if math.isnan(loss_val):
                             raise ValueError(f"NaN loss detected at step {curr_step}.")
                         
-                        if curr_step % self.log_every == 0 and self.logger:
+                        if self.logger:
                             ppl = float(metrics["ppl"])
-                            self.logger.log_message(f"S{curr_step} | Loss: {loss_val:.4f} | PPL: {ppl:.2f}")
-                            self.logger.log_metrics_summary(step=curr_step, metrics={"loss": loss_val, "perplexity": ppl})
+                            extra_metrics = {
+                                k: float(v)
+                                for k, v in metrics.items()
+                                if k not in ("loss", "ppl")
+                            }
+                            summary_metrics = {"loss": loss_val, "perplexity": ppl, **extra_metrics}
+
+                        if curr_step % self.log_every == 0 and self.logger:
+                            extra_str = " | ".join(f"{k}: {v:.4f}" for k, v in extra_metrics.items())
+                            msg = f"S{curr_step} | Loss: {loss_val:.4f} | PPL: {ppl:.2f}"
+                            if extra_str:
+                                msg = f"{msg} | {extra_str}"
+                            self.logger.log_message(msg)
+                            self.logger.log_metrics_summary(step=curr_step, metrics=summary_metrics)
                             logged_to_csv = True
                             
                         # 2. Asynchronous checkpointing
                         if curr_step % self.checkpoint_every == 0 and self.checkpointer:
                             self.checkpointer.save(curr_step, metrics_dict={"loss": loss_val})
                             if self.logger and not logged_to_csv:
-                                ppl = float(metrics["ppl"])
-                                self.logger.log_metrics_summary(step=curr_step, metrics={"loss": loss_val, "perplexity": ppl})
+                                self.logger.log_metrics_summary(step=curr_step, metrics=summary_metrics)
                         
                     # 3. Model sampling/evaluation
                     if self.eval_fn and curr_step % self.eval_every == 0:
@@ -411,6 +439,7 @@ class Trainer:
                         )
                         
                         # Re-instantiate JAX stream with updated shape configurations
+                        loader_stream.close()
                         loader_stream = make_stream(
                             next_seq,
                             next_batch,

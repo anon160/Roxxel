@@ -101,6 +101,9 @@ def test_int32_tokenized_dataset():
 
 def test_logger():
     print("--- Testing Logger ---")
+    import csv
+    import tempfile
+    import shutil
     from roxxel import Logger
     
     # 1. Test standard tqdm console logging
@@ -112,6 +115,23 @@ def test_logger():
         assert logger.pbar.n == 10
         logger.update_pbar(step=15)
         assert logger.pbar.n == 15
+
+    # 2. Test rank-0 CSV logging
+    temp_dir = tempfile.mkdtemp()
+    try:
+        with Logger(log_dir=temp_dir) as logger:
+            logger.log_metrics_summary(step=1, metrics={"loss": 2.5, "acc": 0.5})
+            logger.log_metrics_summary(step=2, metrics={"loss": 1.5, "acc": 0.75})
+
+        csv_path = os.path.join(temp_dir, "metrics.csv")
+        assert os.path.exists(csv_path)
+        with open(csv_path, "r", newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        assert len(rows) == 2
+        assert rows[0]["step"] == "1" and float(rows[0]["loss"]) == 2.5 and float(rows[0]["acc"]) == 0.5
+        assert rows[1]["step"] == "2" and float(rows[1]["loss"]) == 1.5 and float(rows[1]["acc"]) == 0.75
+    finally:
+        shutil.rmtree(temp_dir)
             
     print("Logger tests passed successfully!\n")
 
@@ -792,6 +812,78 @@ def test_tokenizer_integration():
         
     clean_shards(base_name)
     print("Tokenizer integration tests passed successfully!\n")
+
+
+def test_trainer_aux_and_csv_logging():
+    print("--- Testing Trainer (loss, aux) and CSV Logging ---")
+    try:
+        from roxxel.trainer import Curriculum, Trainer
+        from flax import nnx
+        import optax
+        import jax.numpy as jnp
+    except ImportError:
+        import pytest
+        pytest.skip("Flax and optax dependencies are not installed.")
+        return
+
+    import csv
+    import tempfile
+    import shutil
+
+    base_name = "./test_trainer_aux_ds"
+    clean_shards(base_name)
+
+    tokens = [np.arange(i * 64, (i + 1) * 64, dtype=np.int32) for i in range(6)]
+    rox = Roxxel(filepath=f"{base_name}_*.rox")
+    rox.write(tokens, separator=None, block_size=256, max_shard_bytes=10000)
+
+    class SimpleModel(nnx.Module):
+        def __init__(self):
+            self.w = nnx.Param(jnp.array([1.0]))
+        def __call__(self, x):
+            return jnp.mean(x.astype(jnp.float32)) * self.w[0]
+
+    for grad_accum, use_dict in [(1, False), (2, True)]:
+        model = SimpleModel()
+        optimizer = nnx.Optimizer(model, optax.sgd(0.001), wrt=nnx.Param)
+
+        def loss_fn(model, batch):
+            loss = model(batch) * 0.01
+            if use_dict:
+                return {"loss": loss, "acc": jnp.array(0.8)}
+            return loss, {"acc": jnp.array(0.8)}
+
+        temp_dir = tempfile.mkdtemp()
+        try:
+            with Roxxel(filepath=f"{base_name}_*.rox") as ds:
+                phases = [{"steps": 2, "batch_size": 2, "seq_len": 8}]
+                curriculum = Curriculum(primary_streamer=ds, phases=phases)
+                trainer = Trainer(
+                    model=model,
+                    optimizer=optimizer,
+                    curriculum=curriculum,
+                    loss_fn=loss_fn,
+                    save_path=temp_dir,
+                    log_every=1,
+                    checkpoint_every=10,
+                    seed=42,
+                    grad_accum_steps=grad_accum,
+                )
+                trainer.run()
+
+            csv_path = os.path.join(temp_dir, "metrics.csv")
+            assert os.path.exists(csv_path)
+            with open(csv_path, "r", newline="", encoding="utf-8") as f:
+                rows = list(csv.DictReader(f))
+            assert len(rows) == 2
+            assert set(rows[0].keys()) == {"step", "loss", "perplexity", "acc"}
+            assert abs(float(rows[0]["acc"]) - 0.8) < 1e-5
+        finally:
+            shutil.rmtree(temp_dir)
+
+    clean_shards(base_name)
+    print("Trainer (loss, aux) and CSV Logging tests passed successfully!\n")
+
 
 if __name__ == "__main__":
     test_fused_sharded_mode()
