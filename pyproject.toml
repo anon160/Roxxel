@@ -30,7 +30,7 @@ dependencies = [
 [project.optional-dependencies]
 docs = [
     "mkdocs>=1.5.0",
-    "mkdocs-material>=9.0.0",
+    "mkdocs-material>=9.8.2",
     "mkdocstrings[python]>=0.24.0",
     "griffe>=0.38.0"
 ]
