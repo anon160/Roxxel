@@ -24,7 +24,7 @@ dependencies = [
     "flax>=0.12.7",
     "optax>=0.2.8",
     "orbax-checkpoint>=0.11.40",
-    "tqdm>=4.65.0"
+    "tqdm>=4.70.1"
 ]
 
 [project.optional-dependencies]
