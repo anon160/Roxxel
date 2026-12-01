@@ -19,7 +19,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "numpy>=1.20.0",
+    "numpy>=2.4.6",
     "jax>=0.10.1",
     "flax>=0.12.7",
     "optax>=0.2.8",
